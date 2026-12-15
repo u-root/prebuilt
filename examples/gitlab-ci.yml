@@ -1,0 +1,60 @@
+# Example GitLab CI pipeline for building and publishing prebuilt releases to
+# the GitLab Generic Package Registry. Copy to .gitlab-ci.yml and adjust the
+# image / runner tags for your GitLab instance.
+
+stages:
+  - verify
+  - publish
+
+variables:
+  PREBUILT_PACKAGE: prebuilt
+
+verify:
+  stage: verify
+  image: golang:1.24-bookworm
+  script:
+    - go test ./...
+    - cd builder && go test ./...
+    - go run ./cmd/prebuilt verify --dir ../artifacts
+
+# Runs on tag pushes (e.g. v2026.12.14). Plans dirty artifacts against the
+# latest Generic Package release, builds only dirty artifacts, and publishes an
+# umbrella release (promoting unchanged blobs by SHA-256).
+build_and_publish:
+  stage: publish
+  image: golang:1.24-bookworm
+  services:
+    - docker:dind
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v/'
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends docker.io python3
+  script:
+    - cd builder && go build -o /usr/local/bin/prebuilt ./cmd/prebuilt && cd ..
+    - |
+      prebuilt plan \
+        --dir artifacts \
+        --store gitlab \
+        --gitlab-url "$CI_SERVER_URL" \
+        --gitlab-project "$CI_PROJECT_ID" \
+        --gitlab-package "$PREBUILT_PACKAGE" \
+        --base latest \
+        --format json > plan.json
+    - |
+      for id in $(python3 -c 'import json; p = json.load(open("plan.json")); print("\n".join(i["id"] for i in (p.get("items") or []) if i.get("action") == "build"))'); do
+        prebuilt build --dir artifacts --id "$id" --out dist
+      done
+    - |
+      prebuilt publish \
+        --dir artifacts \
+        --built-dir dist \
+        --store gitlab \
+        --gitlab-url "$CI_SERVER_URL" \
+        --gitlab-project "$CI_PROJECT_ID" \
+        --gitlab-package "$PREBUILT_PACKAGE" \
+        --release "$CI_COMMIT_TAG" \
+        --commit "$CI_COMMIT_SHA" \
+        --base latest

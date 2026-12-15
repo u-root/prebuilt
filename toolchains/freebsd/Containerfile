@@ -1,0 +1,16 @@
+# FreeBSD cross-build toolchain container using FreeBSD's tools/build/make.py
+# with Debian's Clang/LLD and required host libraries.
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    clang \
+    libarchive-dev \
+    libbz2-dev \
+    liblzma-dev \
+    lld \
+    llvm \
+    python3 \
+    zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*

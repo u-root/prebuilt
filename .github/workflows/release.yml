@@ -1,0 +1,187 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish (e.g. v2026.12.11)"
+        required: true
+        type: string
+      force:
+        description: "Force rebuilding all artifacts even if unchanged"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      base_release: ${{ steps.plan.outputs.base_release }}
+      build_ids: ${{ steps.plan.outputs.build_ids }}
+      has_builds: ${{ steps.plan.outputs.has_builds }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Compute build plan
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISPATCH_TAG: ${{ inputs.release_tag }}
+          FORCE_BUILD: ${{ inputs.force }}
+        working-directory: builder
+        run: |
+          if [ -n "$DISPATCH_TAG" ]; then
+            tag="$DISPATCH_TAG"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          extra_flags=()
+          if [ "$FORCE_BUILD" = "true" ]; then
+            extra_flags+=(--force)
+          fi
+          go run ./cmd/prebuilt plan \
+            --dir ../artifacts \
+            --store github \
+            --repo "$GITHUB_REPOSITORY" \
+            "${extra_flags[@]}" \
+            --format json > "$RUNNER_TEMP/plan.json"
+          python3 - "$tag" "$RUNNER_TEMP/plan.json" <<'EOF'
+          import json, os, sys
+
+          tag, plan_path = sys.argv[1], sys.argv[2]
+          if (
+              not tag
+              or tag in (".", "..", "latest")
+              or any(c in "/\\" or ord(c) <= 0x20 or ord(c) == 0x7F for c in tag)
+          ):
+              sys.exit(f"invalid release_tag: {tag!r}")
+          with open(plan_path) as fh:
+              plan = json.load(fh)
+          base_release = plan.get("base_release", "")
+          items = plan.get("items") or []
+          build_ids = [item["id"] for item in items if item.get("action") == "build"]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"release_tag={tag}\n")
+              out.write(f"base_release={base_release}\n")
+              out.write(f"build_ids={json.dumps(build_ids)}\n")
+              out.write(f"has_builds={'true' if build_ids else 'false'}\n")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"## Plan for `{tag}`\n\n")
+              summary.write(f"Base release: `{base_release or '(none)'}`\n\n")
+              summary.write("| Action | Artifact | Reason | BuildKey |\n")
+              summary.write("| :--- | :--- | :--- | :--- |\n")
+              for item in items:
+                  key = item.get("build_key", "")[:19]
+                  summary.write(
+                      f"| `{item['action'].upper()}` | `{item['id']}` | {item['reason']} | `{key}` |\n"
+                  )
+          EOF
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.has_builds == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        id: ${{ fromJson(needs.plan.outputs.build_ids) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build artifact
+        env:
+          ARTIFACT_ID: ${{ matrix.id }}
+        working-directory: builder
+        run: go run ./cmd/prebuilt build --dir ../artifacts --id "$ARTIFACT_ID" --out ../dist
+
+      - name: Upload built artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: built-${{ strategy.job-index }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, build]
+    if: "!cancelled() && needs.plan.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Download built artifacts
+        if: needs.plan.outputs.has_builds == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: built-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish umbrella release (with copy-forward promotion)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          BASE_RELEASE: ${{ needs.plan.outputs.base_release }}
+          FORCE_BUILD: ${{ inputs.force }}
+        working-directory: builder
+        run: |
+          mkdir -p ../dist
+          extra_flags=()
+          if [ "$FORCE_BUILD" = "true" ] || [ -z "$BASE_RELEASE" ]; then
+            extra_flags+=(--force)
+          else
+            extra_flags+=(--base "$BASE_RELEASE")
+          fi
+          go run ./cmd/prebuilt publish \
+            --dir ../artifacts \
+            --built-dir ../dist \
+            --release "$RELEASE_TAG" \
+            --commit "$GITHUB_SHA" \
+            --store github \
+            --repo "$GITHUB_REPOSITORY" \
+            "${extra_flags[@]}"
+
+      - name: Attest newly built artifacts
+        if: needs.plan.outputs.has_builds == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.tar.gz

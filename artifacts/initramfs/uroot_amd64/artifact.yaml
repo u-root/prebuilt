@@ -1,0 +1,20 @@
+id: initramfs/uroot_amd64
+builder: uroot
+# Pin to the GHCR digest printed by .github/workflows/toolchains.yml before
+# running containerized CI releases:
+# toolchain: ghcr.io/u-root/prebuilt-go@sha256:...
+
+source:
+  git: https://github.com/u-root/u-root.git
+  ref: v0.16.0
+  commit: a9c0bf61c74128eceaed057ee98f4068b603c5f9
+  track: v0.16.*
+
+params:
+  goos: linux
+  goarch: amd64
+  commands:
+    - core
+  format: cpio
+  compression: gzip
+  output_name: initramfs.cpio.gz

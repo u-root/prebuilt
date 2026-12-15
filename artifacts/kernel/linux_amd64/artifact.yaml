@@ -1,0 +1,18 @@
+id: kernel/linux_amd64
+builder: linux
+# Pin to the GHCR digest printed by .github/workflows/toolchains.yml before
+# running containerized CI releases:
+# toolchain: ghcr.io/u-root/prebuilt-linux@sha256:...
+
+source:
+  git: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+  ref: v6.12.121
+  commit: 9d1a0a88d90ae4f45ec1a123b0a20ffd35ae54e4
+  track: v6.12.*
+
+params:
+  arch: x86_64
+  config: defconfig
+  target: bzImage
+  outputs:
+    - arch/x86/boot/bzImage

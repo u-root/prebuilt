@@ -1,0 +1,117 @@
+name: PR Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet and test root module (zero-dep fetch + manifest)
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Vet and test builder module
+        working-directory: builder
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Verify checked-in artifact specs
+        working-directory: builder
+        run: go run ./cmd/prebuilt verify --dir ../artifacts
+
+  pr-dirty:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      ids: ${{ steps.detect.outputs.ids }}
+      has_builds: ${{ steps.detect.outputs.has_builds }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Detect touched artifacts with pinned toolchains
+        id: detect
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          (cd builder && go run ./cmd/prebuilt verify --dir ../artifacts --format json) > "$RUNNER_TEMP/verified.json"
+          python3 - "$RUNNER_TEMP/verified.json" <<'EOF'
+          import json, os, pathlib, subprocess, sys
+
+          with open(sys.argv[1]) as fh:
+              specs = json.load(fh)
+          pinned = {s["id"] for s in specs if s.get("toolchain")}
+
+          base = "origin/" + os.environ["BASE_REF"]
+          out = subprocess.check_output(
+              ["git", "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", f"{base}...HEAD", "--", "artifacts/"],
+              text=True,
+          )
+          root = pathlib.Path("artifacts")
+          touched = set()
+          for line in out.splitlines():
+              p = pathlib.Path(line)
+              cur = p.parent
+              while cur != root and root in cur.parents:
+                  if (cur / "artifact.yaml").is_file():
+                      art_id = cur.relative_to(root).as_posix()
+                      if art_id in pinned:
+                          touched.add(art_id)
+                      break
+                  cur = cur.parent
+
+          ids = sorted(touched)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"ids={json.dumps(ids)}\n")
+              fh.write(f"has_builds={'true' if ids else 'false'}\n")
+          EOF
+
+  build-touched:
+    needs: [test, pr-dirty]
+    if: needs.pr-dirty.outputs.has_builds == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        id: ${{ fromJson(needs.pr-dirty.outputs.ids) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Test-build touched artifact
+        env:
+          ARTIFACT_ID: ${{ matrix.id }}
+        working-directory: builder
+        run: go run ./cmd/prebuilt build --dir ../artifacts --id "$ARTIFACT_ID" --out ../dist

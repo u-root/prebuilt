@@ -1,0 +1,4 @@
+dist/
+prebuilt-bin
+*.test
+.DS_Store

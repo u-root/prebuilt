@@ -1,0 +1,18 @@
+id: kernel/freebsd_amd64
+builder: freebsd
+# Pin to the GHCR digest printed by .github/workflows/toolchains.yml before
+# running containerized CI releases:
+# toolchain: ghcr.io/u-root/prebuilt-freebsd@sha256:...
+
+source:
+  git: https://github.com/freebsd/freebsd-src.git
+  ref: release/14.5.0-p5
+  commit: 6883ae722e14b743f10db462bb09a58a26dc4743
+  track: release/14.*
+
+params:
+  target: amd64
+  target_arch: amd64
+  kernconf: GENERIC
+  outputs:
+    - boot/kernel/kernel
